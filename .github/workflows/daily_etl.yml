@@ -4,42 +4,55 @@ on:
   schedule:
     - cron: '10 10 * * *'
   workflow_dispatch:
+    inputs:
+      date:
+        description: 'Replay archived YYYY-MM-DD without scraping (empty for daily run)'
+        required: false
+        type: string
+
+concurrency:
+  group: daily-rates
+  cancel-in-progress: false
 
 jobs:
   run-etl:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-
+    timeout-minutes: 25
     permissions:
       contents: write
-
     env:
-      COOKIES: ${{ secrets.COOKIES_ }}
-      DATABASE_URL: ${{ secrets.NEON_DB_URL }}
-
+      PYTHONUNBUFFERED: "1"
+      REPLAY_DATE: ${{ inputs.date }}
     steps:
-      - name: Checkout repo
-        uses: actions/checkout@v3
-        with:
-          persist-credentials: true
-          
-      - name: Setup Python
-        uses: actions/setup-python@v4
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-
-      - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
-
-      - name: Run ETL
-        run: python main.py
-
-      - name: Commit updated CSV
+          cache: pip
+      - run: python -m pip install -r requirements.txt
+      - name: Collect and validate raw files
+        if: env.REPLAY_DATE == ''
+        env:
+          COOKIES: ${{ secrets.COOKIES_ }}
+        run: python main.py collect
+      - name: Persist raw snapshots before opening Neon
+        if: env.REPLAY_DATE == ''
         run: |
           git config --local user.email "actions@github.com"
           git config --local user.name "github-actions"
-          git add storage/history
-          git add storage/data_raw
-          git commit -m "Daily data update" || echo "No changes to commit"
-          git push origin HEAD
+          git add -- storage/data_raw
+          if ! git diff --cached --quiet; then
+            git commit -m "Daily data update"
+            git push origin HEAD:main
+          fi
+      - name: Load archived days in order
+        env:
+          DATABASE_URL: ${{ secrets.NEON_DB_URL }}
+        run: |
+          if [[ -n "$REPLAY_DATE" ]]; then
+            python main.py load --date "$REPLAY_DATE"
+          else
+            python main.py pending
+          fi
+          python main.py audit
