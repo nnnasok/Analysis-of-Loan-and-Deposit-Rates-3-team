@@ -7,8 +7,6 @@ import psycopg2
 from dotenv import load_dotenv
 from sqlalchemy.exc import DBAPIError
 
-from etl.transform_all import audit, load
-
 
 def main():
     parser = argparse.ArgumentParser()
@@ -19,6 +17,8 @@ def main():
     if (args.mode == "load") != (args.date is not None):
         parser.error("--date YYYY-MM-DD is required for load and only valid with load")
     load_dotenv()
+    from etl.transform_all import audit, load
+
     start = monotonic()
     if args.mode == "audit":
         audit()
@@ -36,6 +36,10 @@ def main():
 if __name__ == "__main__":
     try:
         main()
+    except ValueError as exc:
+        from etl.load import report
+        report(f"Ошибка проверки данных — {exc}")
+        sys.exit(1)
     except (psycopg2.Error, DBAPIError) as exc:
         error = getattr(exc, "orig", exc)
         diag = getattr(error, "diag", None)

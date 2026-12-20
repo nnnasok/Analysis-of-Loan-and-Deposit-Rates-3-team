@@ -113,7 +113,7 @@ class QualityTests(unittest.TestCase):
             cities = [{"id": 1, "name": "city"}]
             offers = [dict(product_url=f"/deposit/{i}/", bank_id=1, product_name="Test",
                            currency="RUB", rate_min=12, rate_max=15, period_from=90,
-                           amount_from=1000) for i in range(10)]
+                           amount_from=1000, efficient_rate=15) for i in range(10)]
             days = [date(2026, 1, i) for i in (1, 2, 3)]
             for d, n in zip(days, [10, 7, 6]):
                 write_files(root, d, cities, {("deposits", 1): offers[:n]})

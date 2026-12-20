@@ -4,6 +4,7 @@ from time import monotonic
 
 from etl import db_writer as db
 from etl.transform import archive, snapshot
+from etl.quality import validate
 
 
 def load(mode, target=None):
@@ -16,11 +17,17 @@ def load(mode, target=None):
         if not done and mode != "rebuild" and len(days) > 1:
             raise ValueError("empty rates_v2, run rebuild first")
         processed = 0
+        previous = None
         for day in days:
             if day in done and day != target:
+                previous = day
                 continue
             start = monotonic()
             snap = snapshot(day, files[day])
+            if mode != "rebuild" and day not in done:
+                baseline = snapshot(previous, files[previous]) if previous else None
+                validate(snap, baseline)
+            previous = day
             parsed = monotonic()
             opened, closed_count = db.transaction(conn, db.apply_day, snap)
             processed += 1

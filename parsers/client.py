@@ -47,6 +47,9 @@ class Client:
                     while self.pause_until > monotonic():
                         await asyncio.sleep(self.pause_until - monotonic())
                     self.stats["requests"] += 1
+                    if self.stats["requests"] % 100 == 0:
+                        print(f"HTTP requests={self.stats['requests']} retries={self.stats['retries']}",
+                              flush=True)
                     async with self.session.get(url, params=params, headers=headers,
                                                 allow_redirects=False, timeout=cfg.TIMEOUT) as res:
                         reason = f"HTTP {res.status}"
@@ -57,12 +60,14 @@ class Client:
                         if res.status not in (408, 429, 500, 502, 503, 504):
                             raise InvalidResponse(reason)
                         delay = retry_delay(res.headers.get("Retry-After"))
+                        require(delay <= 120, "Retry-After exceeds two minutes, retry job later")
                         if res.status == 429 or delay:
                             self.pause_until = max(self.pause_until, monotonic() + max(delay, 2**attempt))
             except (aiohttp.ClientError, asyncio.TimeoutError, json.JSONDecodeError, UnicodeError) as exc:
                 reason = type(exc).__name__
             if attempt + 1 < cfg.ATTEMPTS:
                 self.stats["retries"] += 1
+                print(f"Retry {kind} after {reason}, attempt {attempt+1}", flush=True)
                 await asyncio.sleep(2**attempt + random.random())
         raise InvalidResponse(f"{reason} after {cfg.ATTEMPTS} attempts")
 
