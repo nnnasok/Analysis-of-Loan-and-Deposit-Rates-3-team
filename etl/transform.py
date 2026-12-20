@@ -1,93 +1,129 @@
-import pandas as pd
+"""One dated snapshot. No implicit reads of yesterday's files."""
+import csv
 import hashlib
-from datetime import datetime, timezone, timedelta
-import os 
-# UTC+3 timezone
-utc_plus_3 = timezone(timedelta(hours=3))
+import io
+import json
+import re
+from collections import defaultdict
+from dataclasses import dataclass, field
+from datetime import date
+from decimal import Decimal, InvalidOperation
+from functools import lru_cache
+from pathlib import Path
 
-def compute_hash(row, fields):
-    """создаём хэш на основе значимых полей."""
-    concat = "|".join(str(row.get(f)) for f in fields)
-    return hashlib.sha256(concat.encode("utf-8")).hexdigest()
-
-def add_hash_and_flags(df: pd.DataFrame, hash_fields=None, product_type: str="credit") -> pd.DataFrame:
-    """
-    добавляет product_hash, is_actual, start_time, end_time.
-    хэш используется, чтобы понимать: это то же самое предложение или новое на основе одной колонки
-    """
-    if hash_fields is None:
-        if product_type == "credits":
-            # для кредитов можно: ставка + сумма + банк + срок
-            # нужно нормализовать поля для кредитов и вкладов (upd: не нужно)
-            hash_fields = ['offer_id', 'offer_type', 'offer_pledge', 'bank_id', 'bank_uid', 'rateMin', 'rateMax', 'amountMin', 'amountMax', 'termMin', 'termMax', 'periodToNotation']
-
-        elif product_type == "deposits":
-            # поменять
-            hash_fields = [
-                "bank_name",
-                "rate_min", "rate_max",
-                "amount_from", "amount_to",
-                "period_from", "period_to"
-            ]
-        elif product_type == 'regions':
-            hash_fields = [
-                "region_url", 
-                "name",
-            ]
-        else:
-            raise ValueError(f"Неизвестный product_type: {product_type}")
-        
-        
-    df = df.copy()
-    df["product_hash"] = df.apply(lambda row: compute_hash(row, hash_fields), axis=1)
-    df["is_actual"] = True
-    df["start_time"] = datetime.now(utc_plus_3).strftime("%Y-%m-%d %H:%M:%S")
-    df["end_time"] = None
-    return df
+ROOT = Path("storage/data_raw")
+KINDS = ("credits", "deposits")
+DATE = re.compile(r"(\d{4}-\d\d-\d\d)\.csv$")
+DEPOSIT = re.compile(r"/deposit/(\d+)/?(?:[?#].*)?$")
+FIELDS = {
+    "credits": "productUid partner_id partner_name productName url meta_currency meta_rateMin meta_rateMax meta_amountMin meta_amountMax meta_termMin meta_termMax meta_fullCreditRateMin meta_fullCreditRateMax".split(),
+    "deposits": "product_url bank_id bank_name product_name product_url currency rate_min rate_max amount_from amount_to period_from period_to efficient_rate".split(),
+}
 
 
-def merge_with_history(new_df: pd.DataFrame, history_path: str, product_type: str="credit", hash_fields=None) -> pd.DataFrame:
-    """
-    Добавляет хэши и флаги к новому набору данных.
-    Сравнивает новый набор данных с историческим CSV.
-    Помечает неактуальные записи и добавляет новые.
-    """
-    new_df = add_hash_and_flags(new_df, hash_fields=hash_fields, product_type=product_type)
-    try:
-        old_df = pd.read_csv(history_path)
-        print(f"[INFO] Загружена история: {len(old_df)} записей")
-    except FileNotFoundError:
-        print("[INFO] История не найдена, создаём новую")
-        return new_df
-
-    # совпадающие по хэшу остаются актуальными
-    merged = pd.concat([old_df, new_df])
-    merged.drop_duplicates(subset=["product_hash"], keep="last", inplace=True)
-
-    # inactive = []
-    # # если есть region_id, то деактивация только по регионам, которые обновились
-    # if "region_id" in new_df.columns and "region_id" in old_df.columns:
-    #     regions_today = set(new_df["region_id"])
-    #     for region in regions_today:
-    #         old_subset = old_df[old_df["region_id"] == region]
-    #         new_subset = new_df[new_df["region_id"] == region]
-
-    #         old_hashes = set(old_subset["product_hash"])
-    #         new_hashes = set(new_subset["product_hash"])
-    #         inactive.extend(old_hashes - new_hashes)
-    # else:
-    #     # для таблиц без region_id (например, сами продукты), мы ничего не деактивируем
-    #     inactive = []
-    #     new_hashes = set()
+def archive(root=ROOT):
+    days = defaultdict(list)
+    for kind in (*KINDS, "regions"):
+        for path in (root / kind).rglob("*.csv"):
+            match = DATE.search(path.name)
+            if match:
+                days[date.fromisoformat(match[1])].append(path)
+    return dict(sorted(days.items()))
 
 
-    old_hashes = set(old_df["product_hash"])
-    new_hashes = set(new_df["product_hash"])
-    inactive = old_hashes - new_hashes
-    
-    merged.loc[merged["product_hash"].isin(inactive), "is_actual"] = False
-    merged.loc[merged["product_hash"].isin(inactive), "end_time"] = datetime.now(utc_plus_3).strftime("%Y-%m-%d %H:%M:%S")
+def number(value):
+    if not value or value.lower() in ("nan", "nat", "none", "null"):
+        return None
+    v = Decimal(value.replace(",", "."))
+    if not v.is_finite():
+        raise ValueError("non-finite value")
+    return format(v.normalize(), "f")
 
-    print(f"[INFO] Обновлено типа {product_type}: актуальных {len(new_hashes)}, устаревших {len(inactive)}")
-    return merged
 
+def integer(value):
+    v = number(value)
+    return int(v) if v is not None else None
+
+
+@lru_cache(maxsize=32768)
+def normalize(kind, values):
+    source, bank, bank_name, name, url, currency, *amounts = values
+    if kind == "deposits":
+        match = DEPOSIT.search(source)
+        if not match:
+            raise ValueError("invalid deposit URL")
+        source = match[1]
+    if not source.isdecimal():
+        raise ValueError("missing product UID")
+    bank_id = integer(bank)
+    product = f"{kind}/{source}"
+    terms = [number(v) for v in amounts]
+    low, high = terms[:2]
+    if low is None and high is None:
+        raise ValueError("no rates")
+    if low and high and Decimal(low) > Decimal(high):
+        raise ValueError("inverted rates")
+    if kind == "credits":
+        terms.append(None)
+    else:
+        terms[6:6] = [None, None]
+    version = (product, bank_id, name, url, currency, *terms)
+    digest = hashlib.sha256(json.dumps(version, ensure_ascii=False).encode()).hexdigest()
+    return product, bank_id, bank_name, (digest, *version)
+
+
+@dataclass
+class Snapshot:
+    day: date
+    regions: dict = field(default_factory=dict)
+    banks: dict = field(default_factory=dict)
+    versions: dict = field(default_factory=dict)
+    links: dict = field(default_factory=dict)
+    coverage: dict = field(default_factory=dict)
+    errors: list = field(default_factory=list)
+    rows: int = 0
+    checksum: str = ""
+
+
+def snapshot(day, paths):
+    snap = Snapshot(day)
+    checksum = hashlib.sha256()
+    conflicts = set()
+    for path in sorted(paths):
+        data = path.read_bytes()
+        checksum.update(str(path.relative_to(path.parents[1])).encode())
+        checksum.update(hashlib.sha256(data).digest())
+        rows = csv.DictReader(io.StringIO(data.decode("utf-8-sig"), newline=""), strict=True)
+        if path.parent.name == "regions":
+            for row in rows:
+                snap.regions[int(row["id"])] = row["name"]
+            continue
+        kind, city = path.parents[1].name, int(path.parent.name)
+        snap.regions.setdefault(city, None)
+        segment = (kind, city)
+        if segment in snap.coverage:
+            raise ValueError(f"duplicate file for {day} {segment}")
+        snap.coverage[segment] = True
+        before = snap.rows
+        for i, row in enumerate(rows, 2):
+            snap.rows += 1
+            try:
+                values = tuple((row.get(k) or "").strip() for k in FIELDS[kind])
+                product, bank, title, version = normalize(kind, values)
+                key = (product, city)
+                if key in conflicts or snap.links.get(key, version[0]) != version[0]:
+                    conflicts.add(key)
+                    snap.links.pop(key, None)
+                    raise ValueError("conflicting terms in same city")
+                snap.links[key] = version[0]
+                snap.versions[version[0]] = version
+                if bank is not None:
+                    snap.banks[bank] = title
+            except (ValueError, InvalidOperation) as exc:
+                snap.coverage[segment] = False
+                snap.errors.append([kind, city, i, str(exc)[:140]])
+        if snap.rows == before:
+            snap.coverage[segment] = False
+            snap.errors.append([kind, city, 0, "empty file"])
+    snap.checksum = checksum.hexdigest()
+    return snap
