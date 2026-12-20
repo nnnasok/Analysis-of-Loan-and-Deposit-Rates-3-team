@@ -5,6 +5,10 @@ on:
     - cron: '10 10 * * *'
   workflow_dispatch:
     inputs:
+      probe:
+        description: 'Check API and compare sessions without writing to Git or Neon'
+        type: boolean
+        default: false
       date:
         description: 'Replay archived YYYY-MM-DD without scraping (empty for daily run)'
         required: false
@@ -15,8 +19,30 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  check-api:
+    if: inputs.probe
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+      - run: python -m pip install -r requirements.txt
+      - run: python -m unittest discover -s tests -v
+      - run: python main.py probe
+      - name: Compare saved and fresh sessions
+        env:
+          COOKIES: ${{ secrets.COOKIES_ }}
+        run: python -m scripts.compare_sessions
+
   run-etl:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && !inputs.probe
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:

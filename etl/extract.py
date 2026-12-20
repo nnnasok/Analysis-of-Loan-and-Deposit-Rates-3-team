@@ -1,73 +1,40 @@
-# from parsers.credits_parser_b import parse_credits
-# from parsers.deposits_parser_b import parse_deposits
-# from parsers.regions_parser_b import fetch_regions
-# import time
-# import random 
-
-# def collect_new_data(take_credits=True, take_deposits=True, SESSION=None):
-#     # fetch_regions -> pd.DataFrame 
-#     regions = fetch_regions()
-    
-#     if len(regions) > 0:
-#         try:
-#             for id, city in zip(regions['id'], regions['region_url']):
-#                 if take_credits:
-#                     try:
-#                         parse_credits(region_id=id)
-#                     except Exception as e:
-#                         print(f"[ERROR] Регион по кредиту {id} не обработан: {e}")
-#                         continue
-                    
-#                 if take_deposits:
-#                     try:
-#                         parse_deposits(SESSION, city=city, region_id=id)
-#                     except Exception as e:
-#                         print(f"[ERROR] Регион по депозиту {id} не обработан: {e}")
-#                         continue
-                    
-#                 print(f"\n=== End with {city}, {id} ===\n")
-#                 time.sleep(random.uniform(1.5, 4.0)) # чтобы не нагружать сервер
-
-
-#         except ValueError:
-#             print(f"[BAD] Изменение полей id, regions_url таблицы. \nАктуальные поля: {list(regions.columns())}")
-#     else:
-#         print(f"[BAD] Не удалось получить список регионов. \nТекущий regions: {regions}")
-
 import asyncio
-import random
-import time
-import pandas as pd
+import re
 
-from parsers.async_credits_parser import parse_credits
-from parsers.async_deposits_parser import parse_deposits
-from parsers.regions_parser_b import fetch_regions
+import aiohttp
+
+import config as cfg
+from parsers.async_credits_parser import credit_details, credit_ids
+from parsers.async_deposits_parser import deposits
+from parsers.client import Client, require
 
 
-def collect_new_data(take_credits=True, take_deposits=True):
-    # fetch_regions -> pd.DataFrame
-    regions_df = fetch_regions()
-    if regions_df.empty:
-        print("[BAD] Не удалось получить список регионов")
-        return
+async def regions(client, n):
+    data = await client.get(cfg.CITIES, {"limit": n})
+    rows = data.get("data")
+    require(isinstance(rows, list) and len(rows) == n, "incomplete city catalog")
+    for r in rows:
+        require(isinstance(r, dict) and str(r.get("id")).isdecimal() and r.get("name")
+                and re.fullmatch(r"[A-Za-z0-9_~()/-]+", r.get("region_url") or ""), "invalid city")
+    require(len({int(r["id"]) for r in rows}) == len({r["region_url"] for r in rows}) == n,
+            "duplicate city")
+    return rows
 
-    # подготовим список регионов для async-парсеров
-    regions_list = [
-        {"region_id": r_id, "city": city}
-        for r_id, city in zip(regions_df["id"], regions_df["region_url"])
-    ]
 
-    if take_credits or take_deposits:
-        async def main():
-            tasks = []
-            if take_credits:
-                tasks.append(parse_credits(regions_df["id"].tolist()))  # список ID регионов
-            if take_deposits:
-                tasks.append(parse_deposits(regions_list[:10]))  # список dicts с id и city
-            if tasks:
-                await asyncio.gather(*tasks)
+async def collect_new_data(cookies=None):
+    async with aiohttp.ClientSession(cookies=cookies) as session:
+        client = Client(session)
+        cities = await regions(client, max(cfg.CREDIT_CITIES, cfg.DEPOSIT_CITIES))
+        offers = {}
 
-        # синхронный wrapper для main.py / VS Code
-        asyncio.run(main())
+        async def credits():
+            ids = await asyncio.gather(*(credit_ids(client, c["id"]) for c in cities[:cfg.CREDIT_CITIES]))
+            products = await credit_details(client, (uid for group in ids for uid in group))
+            for city, group in zip(cities, ids):
+                offers["credits", int(city["id"])] = [products[uid] for uid in group]
 
-    print("[INFO] Все данные по регионам спаршены")
+        async def savings(city):
+            offers["deposits", int(city["id"])] = await deposits(client, city["region_url"])
+
+        await asyncio.gather(credits(), *(savings(c) for c in cities[:cfg.DEPOSIT_CITIES]))
+        return cities, offers, client.stats
